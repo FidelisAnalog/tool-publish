@@ -1,0 +1,326 @@
+name: Publish tool
+
+# Reusable workflow. A tool repo calls it to build itself and open (or update)
+# one pull request in a target repo, containing only the files the tool
+# declares. See README.md for the inputs and a caller example.
+
+on:
+  workflow_call:
+    inputs:
+      tool:
+        description: Short tool name (lowercase letters, digits, hyphens). The PR branch in the target repo is tool/<tool>.
+        required: true
+        type: string
+      target_repo:
+        description: Repo that receives the pull request, as owner/name.
+        required: true
+        type: string
+      app_client_id:
+        description: Client ID of the GitHub App that is installed on the target repo.
+        required: true
+        type: string
+      files:
+        description: >-
+          What to publish, one mapping per line, written "source => destination".
+          Source is relative to the tool repo, destination to the target repo.
+          End both sides with "/" to replace a whole folder; otherwise it is a single file.
+        required: true
+        type: string
+      target_branch:
+        description: Branch of the target repo the pull request is opened against.
+        required: false
+        type: string
+        default: main
+      source_ref:
+        description: Branch, tag or commit of the tool repo to build. Empty means the commit that triggered the caller.
+        required: false
+        type: string
+        default: ''
+      runtime:
+        description: Toolchain to install before building. One of none, node, python.
+        required: false
+        type: string
+        default: none
+      runtime_version:
+        description: Version of the runtime. Empty means the current LTS (node) or the latest 3.x (python).
+        required: false
+        type: string
+        default: ''
+      working_directory:
+        description: Folder of the tool repo the build command runs in.
+        required: false
+        type: string
+        default: '.'
+      build:
+        description: Shell command(s) that build the tool. Empty means there is nothing to build.
+        required: false
+        type: string
+        default: ''
+      merge:
+        description: manual leaves the pull request for a person to merge. auto turns on auto-merge, so it merges once the target repo's required checks pass.
+        required: false
+        type: string
+        default: manual
+      merge_method:
+        description: How an auto-merged pull request is merged. One of squash, merge, rebase.
+        required: false
+        type: string
+        default: squash
+    secrets:
+      app_private_key:
+        description: Private key of the GitHub App.
+        required: true
+
+jobs:
+  publish:
+    name: Publish ${{ inputs.tool }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    concurrency:
+      group: tool-publish-${{ inputs.target_repo }}-${{ inputs.tool }}
+      cancel-in-progress: false
+    env:
+      TOOL: ${{ inputs.tool }}
+      TARGET_REPO: ${{ inputs.target_repo }}
+      TARGET_BRANCH: ${{ inputs.target_branch }}
+      RUNTIME: ${{ inputs.runtime }}
+      MERGE: ${{ inputs.merge }}
+      MERGE_METHOD: ${{ inputs.merge_method }}
+    steps:
+      - name: Validate inputs
+        id: validate
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$TOOL" =~ ^[a-z0-9][a-z0-9-]*$ ]] || fail "tool must be lowercase letters, digits and hyphens, got '$TOOL'"
+          [[ "$TARGET_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || fail "target_repo must be owner/name, got '$TARGET_REPO'"
+          case "$RUNTIME" in none|node|python) ;; *) fail "runtime must be none, node or python, got '$RUNTIME'" ;; esac
+          case "$MERGE" in manual|auto) ;; *) fail "merge must be manual or auto, got '$MERGE'" ;; esac
+          case "$MERGE_METHOD" in squash|merge|rebase) ;; *) fail "merge_method must be squash, merge or rebase, got '$MERGE_METHOD'" ;; esac
+          echo "owner=${TARGET_REPO%%/*}" >> "$GITHUB_OUTPUT"
+          echo "name=${TARGET_REPO##*/}" >> "$GITHUB_OUTPUT"
+
+      - name: Check out tool source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+          path: src
+          persist-credentials: false
+
+      - name: Set up Node
+        if: inputs.runtime == 'node'
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.runtime_version || 'lts/*' }}
+
+      - name: Set up Python
+        if: inputs.runtime == 'python'
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ inputs.runtime_version || '3.x' }}
+
+      # The build runs before the app token exists, so build scripts and their
+      # dependencies never see a credential for the target repo.
+      - name: Build
+        if: inputs.build != ''
+        working-directory: src/${{ inputs.working_directory }}
+        env:
+          BUILD_COMMAND: ${{ inputs.build }}
+        run: bash -euo pipefail -c "$BUILD_COMMAND"
+
+      - name: Get app token for the target repo
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ inputs.app_client_id }}
+          private-key: ${{ secrets.app_private_key }}
+          owner: ${{ steps.validate.outputs.owner }}
+          repositories: ${{ steps.validate.outputs.name }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Check out target repo
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.target_repo }}
+          ref: ${{ inputs.target_branch }}
+          token: ${{ steps.app-token.outputs.token }}
+          path: target
+
+      - name: Copy declared files into the target
+        env:
+          FILES: ${{ inputs.files }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import shutil
+          import sys
+
+          src_root = pathlib.Path("src").resolve()
+          dst_root = pathlib.Path("target").resolve()
+
+
+          def fail(message):
+              print(f"::error::{message}")
+              sys.exit(1)
+
+
+          def inside(root, rel, side):
+              """Return root/rel, refusing anything that lands outside root."""
+              parts = pathlib.PurePosixPath(rel).parts
+              if rel.startswith("/") or "\\" in rel or ".." in parts:
+                  fail(f"{side} path '{rel}' must be relative and must not contain '..'")
+              full = (root / rel).resolve()
+              if full != root and root not in full.parents:
+                  fail(f"{side} path '{rel}' points outside the repo")
+              return full
+
+
+          lines = [line.strip() for line in os.environ["FILES"].splitlines()]
+          lines = [line for line in lines if line and not line.startswith("#")]
+          if not lines:
+              fail("files is empty: nothing to publish")
+
+          destinations = []
+          for line in lines:
+              if "=>" not in line:
+                  fail(f"'{line}' is not written as 'source => destination'")
+              source, destination = (part.strip() for part in line.split("=>", 1))
+              is_folder = source.endswith("/")
+              if is_folder != destination.endswith("/"):
+                  fail(f"'{line}': end both sides with '/' for a folder, or neither for a file")
+              source_rel = source.rstrip("/") or "."
+              dest_rel = destination.rstrip("/")
+              if not dest_rel or dest_rel == ".":
+                  fail(f"'{line}': the destination cannot be the root of the target repo")
+              if pathlib.PurePosixPath(dest_rel).parts[0] in (".git", ".github"):
+                  fail(f"'{line}': publishing into {pathlib.PurePosixPath(dest_rel).parts[0]} is not allowed")
+
+              source_full = inside(src_root, source_rel, "source")
+              dest_full = inside(dst_root, dest_rel, "destination")
+              if dest_full == dst_root:
+                  fail(f"'{line}': the destination cannot be the root of the target repo")
+
+              if is_folder:
+                  if not source_full.is_dir():
+                      fail(f"source folder '{source}' does not exist after the build")
+                  if not any(p.is_file() for p in source_full.rglob("*") if ".git" not in p.relative_to(source_full).parts):
+                      fail(f"source folder '{source}' contains no files")
+                  if dest_full.is_dir() and not dest_full.is_symlink():
+                      shutil.rmtree(dest_full)
+                  elif dest_full.exists() or dest_full.is_symlink():
+                      dest_full.unlink()
+                  shutil.copytree(source_full, dest_full, ignore=shutil.ignore_patterns(".git"))
+              else:
+                  if not source_full.is_file():
+                      fail(f"source file '{source}' does not exist after the build")
+                  if dest_full.is_dir():
+                      fail(f"destination '{destination}' is a folder in the target repo; end both sides with '/' to replace a folder")
+                  dest_full.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copyfile(source_full, dest_full)
+              destinations.append(dest_rel)
+              print(f"{source} => {destination}")
+
+          out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "tool-publish-dests"
+          out.write_text("\n".join(destinations) + "\n")
+          PY
+
+      - name: Open or update the pull request
+        working-directory: target
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+
+          BRANCH="tool/$TOOL"
+          OWNER="${TARGET_REPO%%/*}"
+          SRC_SHA="$(git -C ../src rev-parse HEAD)"
+          SHORT="${SRC_SHA:0:7}"
+          mapfile -t DESTS < "$RUNNER_TEMP/tool-publish-dests"
+
+          # A file the target's .gitignore excludes would be dropped silently.
+          ignored="$(git status --porcelain --ignored -- "${DESTS[@]}" | grep '^!!' || true)"
+          if [ -n "$ignored" ]; then
+            echo "$ignored"
+            fail "The target repo's .gitignore excludes files this tool publishes (listed above)."
+          fi
+
+          git add -A -- "${DESTS[@]}"
+
+          # Everything this run changed must be staged, i.e. inside the declared paths.
+          leftover="$(git status --porcelain | grep -v '^[MADRCT]  ' || true)"
+          if [ -n "$leftover" ]; then
+            echo "$leftover"
+            fail "Changes outside the declared paths (listed above)."
+          fi
+
+          open_pr="$(gh api "repos/$TARGET_REPO/pulls?state=open&base=$TARGET_BRANCH&head=$OWNER:$BRANCH" --jq '.[0].number // empty')"
+
+          if git diff --cached --quiet; then
+            echo "The target already matches this build. Nothing to publish."
+            if [ -n "$open_pr" ]; then
+              gh api -X POST "repos/$TARGET_REPO/issues/$open_pr/comments" \
+                -f body="Closing: $TARGET_BRANCH already matches $GITHUB_REPOSITORY@$SHORT." > /dev/null
+              gh api -X PATCH "repos/$TARGET_REPO/pulls/$open_pr" -f state=closed > /dev/null
+              git push -q origin --delete "$BRANCH" || true
+              echo "Closed stale pull request #$open_pr."
+            fi
+            echo "No changes for **$TOOL**; the target already matches \`$SHORT\`." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          bot_id="$(gh api "users/$APP_SLUG%5Bbot%5D" --jq .id)"
+          git config user.name "$APP_SLUG[bot]"
+          git config user.email "$bot_id+$APP_SLUG[bot]@users.noreply.github.com"
+          git checkout -q -B "$BRANCH"
+          git commit -q -m "Publish $TOOL from $GITHUB_REPOSITORY@$SHORT"
+
+          # Skip the push when the branch already holds this exact content on this base.
+          push=true
+          if git fetch -q --depth=2 origin "refs/heads/$BRANCH" 2>/dev/null; then
+            if [ "$(git rev-parse 'FETCH_HEAD^{tree}')" = "$(git rev-parse 'HEAD^{tree}')" ] &&
+               [ "$(git rev-parse -q --verify 'FETCH_HEAD^' || true)" = "$(git rev-parse 'HEAD^')" ]; then
+              push=false
+            fi
+          fi
+          if [ "$push" = true ]; then
+            git push -q --force origin "HEAD:refs/heads/$BRANCH"
+          else
+            echo "Branch $BRANCH already holds this build."
+          fi
+
+          title="Publish $TOOL ($GITHUB_REPOSITORY@$SHORT)"
+          body="$RUNNER_TEMP/tool-publish-body.md"
+          {
+            echo "Automated publish of **$TOOL**."
+            echo
+            echo "- Source: [$GITHUB_REPOSITORY@$SHORT]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$SRC_SHA)"
+            echo "- Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "- Merge mode: $MERGE"
+            echo
+            echo "Paths replaced:"
+            printf -- '- `%s`\n' "${DESTS[@]}"
+          } > "$body"
+
+          if [ -z "$open_pr" ]; then
+            pr="$(gh api -X POST "repos/$TARGET_REPO/pulls" \
+              -f title="$title" -f head="$BRANCH" -f base="$TARGET_BRANCH" -F body=@"$body" --jq .number)"
+            echo "Opened pull request #$pr."
+          else
+            pr="$open_pr"
+            gh api -X PATCH "repos/$TARGET_REPO/pulls/$pr" -f title="$title" -F body=@"$body" > /dev/null
+            echo "Updated pull request #$pr."
+          fi
+          pr_url="$GITHUB_SERVER_URL/$TARGET_REPO/pull/$pr"
+
+          if [ "$MERGE" = auto ]; then
+            gh pr merge "$pr_url" --auto "--$MERGE_METHOD"
+            echo "Auto-merge is on; it merges when the required checks pass."
+          else
+            gh pr merge "$pr_url" --disable-auto > /dev/null 2>&1 || true
+          fi
+
+          echo "**$TOOL** \`$SHORT\` → $pr_url (merge: $MERGE)" >> "$GITHUB_STEP_SUMMARY"
